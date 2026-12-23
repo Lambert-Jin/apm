@@ -237,6 +237,26 @@ def _audit_cache(
             cached.chmod(original_mode)
 
 
+def _assert_cache_repaired(
+    ledger: Path, before: dict, source: Path, config_path: Path, plugin_id: str
+) -> None:
+    """A refresh must restore the pinned bytes and preserve the user's settings."""
+    after = next(iter(json.loads(ledger.read_bytes())["plugins"].values()))
+    assert after["pending"] is False and after["previous"] is None
+    assert after["snapshot"]["content_commit"] == before["snapshot"]["content_commit"]
+    assert after["snapshot"]["catalog_commit"] != before["snapshot"]["catalog_commit"]
+    assert compute_native_bundle_hash(Path(after["installed_root"])) == compute_native_bundle_hash(
+        source
+    )
+    state = tomlkit.parse(config_path.read_text()).unwrap()
+    assert state["plugins"][plugin_id] == {
+        "enabled": False,
+        "mcp_servers": {"example": {"enabled": False}},
+    }
+    assert state["plugins"]["foreign@external"] == {"enabled": False}
+    assert state["model"] == "gpt-5.3-codex"
+
+
 @pytest.mark.parametrize("mcp_shape", ["file", "inline"])
 def test_installed_cli_registers_complete_codex_bundle_disabled(
     tmp_path: Path,
@@ -313,7 +333,6 @@ def test_installed_cli_registers_complete_codex_bundle_disabled(
             "model": "gpt-5.3-codex",
         },
     )
-    managed_config = config_path.read_bytes()
     stale = _native(codex, env, tmp_path, "config/read", {"includeLayers": True})
     stale_layer = next(layer for layer in stale["layers"] if layer["name"]["type"] == "user")
     _native_write(codex, env, tmp_path, {"model": "gpt-5.4"})
@@ -364,6 +383,7 @@ def test_installed_cli_registers_complete_codex_bundle_disabled(
         "mcp_servers": {"example": {"enabled": False}},
     }
 
+    lock_before = (apm_home / "apm.lock.yaml").read_bytes()
     for label, method, params in (
         (
             "cache-named-resource",
@@ -397,23 +417,26 @@ def test_installed_cli_registers_complete_codex_bundle_disabled(
             f"codex-native-{label}-restore",
         )
         assert result.returncode == 0, result.stdout + result.stderr
-        after = next(iter(json.loads(ledger.read_bytes())["plugins"].values()))
-        assert after["snapshot"]["content_commit"] == before["snapshot"]["content_commit"]
-        assert after["snapshot"]["catalog_commit"] != before["snapshot"]["catalog_commit"]
-        assert compute_native_bundle_hash(
-            Path(after["installed_root"])
-        ) == compute_native_bundle_hash(source)
-        state = tomlkit.parse(config_path.read_text()).unwrap()
-        assert state["plugins"][owned[0]] == {
-            "enabled": False,
-            "mcp_servers": {"example": {"enabled": False}},
-        }
-        assert state["plugins"]["foreign@external"] == {"enabled": False}
-        assert state["model"] == "gpt-5.3-codex"
+        assert (apm_home / "apm.lock.yaml").read_bytes() == lock_before
+        _assert_cache_repaired(ledger, before, source, config_path, owned[0])
+
+    # After recovering the removed copy a frozen replay must not refresh again.
+    repaired_ledger = ledger.read_bytes()
+    repaired_config = config_path.read_bytes()
+    result = _apm(
+        runner,
+        ("install", "-g", "--frozen", "--target", targets),
+        tmp_path,
+        env,
+        "codex-native-after-repair-noop",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert ledger.read_bytes() == repaired_ledger
+    assert config_path.read_bytes() == repaired_config
+    assert (apm_home / "apm.lock.yaml").read_bytes() == lock_before
 
     publisher_manifest = (source / ".codex-plugin/plugin.json").read_bytes()
     before = next(iter(json.loads(ledger.read_bytes())["plugins"].values()))
-    lock_before = (apm_home / "apm.lock.yaml").read_bytes()
     safe_rmtree(Path(before["snapshot"]["path"]), ledger.parent / "snapshots")
     result = _apm(
         runner,
