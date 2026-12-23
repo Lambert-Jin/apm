@@ -22,10 +22,11 @@ from apm_cli.codex_plugins.registrar import (
     synchronize_codex_plugins,
     verify_codex_source_identity,
 )
-from apm_cli.codex_plugins.snapshot import NativeSnapshot
+from apm_cli.codex_plugins.snapshot import NativeSnapshot, prepare_snapshot
 from apm_cli.core.scope import InstallScope
 from apm_cli.install.deployable_source_plan import DeployableSourcePlan
 from apm_cli.utils.content_hash import compute_native_bundle_hash
+from apm_cli.utils.path_security import PathTraversalError
 
 pytestmark = pytest.mark.component
 
@@ -269,6 +270,83 @@ def test_pending_refresh_retries_without_replacing_native_disable(
             == "c" * 40
         )
         client.write_config.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "state, error, diagnostic",
+    [
+        ("missing", CodexNativeError, "injected refresh failure"),
+        ("file", OSError, "not a directory"),
+        ("dangling-link", PathTraversalError, "refuses symlink"),
+    ],
+)
+def test_only_missing_installed_root_starts_cache_repair(
+    tmp_path, monkeypatch, state, error, diagnostic
+):
+    """A missing owned copy is repairable. A link or non-directory remains an error."""
+    deployment = _deployment(tmp_path)
+    modules = tmp_path / "apm_modules"
+    key = deployment.plugin.dependency_key
+    marketplace = marketplace_name(modules, key)
+    ledger = tmp_path / ".codex-native/ownership.json"
+    snapshot = prepare_snapshot(
+        deployment.source_plan,
+        ledger.parent / "snapshots/owned",
+        marketplace,
+        deployment.plugin.name,
+        expected_hash=deployment.source_hash,
+    )
+    installed = tmp_path / "native-installed"
+    manifest = tmp_path / "marketplace.json"
+    manifest.write_text("{}")
+    record = _Record(
+        deployment.plugin.name,
+        deployment.source_hash,
+        snapshot,
+        tmp_path / "config.toml",
+        marketplace_path=manifest,
+        installed_root=installed,
+        pending=False,
+    )
+    _write_records(ledger, {key: record})
+    original = ledger.read_bytes()
+    client = Mock(spec=CodexNativeClient)
+    client.connect.return_value.__enter__ = Mock(return_value=Mock())
+    client.connect.return_value.__exit__ = Mock(return_value=False)
+    client.read_config.return_value = NativeUserConfig(
+        record.config_path,
+        "version",
+        {
+            "marketplaces": {marketplace: registrar._marketplace(snapshot)},
+            "plugins": {f"{record.name}@{marketplace}": {"enabled": False}},
+        },
+    )
+    client.upgrade.side_effect = CodexNativeError("injected refresh failure")
+    monkeypatch.setattr(CodexNativeClient, "for_scope", Mock(return_value=client))
+
+    if state == "file":
+        installed.write_text("unrelated file")
+    elif state == "dangling-link":
+        installed.symlink_to(tmp_path / "absent", target_is_directory=True)
+    with pytest.raises(error, match=diagnostic):
+        synchronize_codex_plugins(
+            [deployment],
+            modules_dir=modules,
+            cwd=tmp_path,
+            scope=InstallScope.USER,
+            retained_keys={key},
+        )
+    if state == "missing":
+        client.upgrade.assert_called_once()
+        pending = json.loads(ledger.read_bytes())["plugins"][key]
+        assert pending["pending"] is True
+        assert pending["previous"] == record.data()["snapshot"]
+        assert pending["snapshot"]["content_commit"] == snapshot.content_commit
+        assert pending["snapshot"]["catalog_commit"] != snapshot.catalog_commit
+    else:
+        client.write_config.assert_not_called()
+        client.upgrade.assert_not_called()
+        assert ledger.read_bytes() == original
 
 
 @pytest.mark.parametrize("fault", ["same-pin", "missing-provenance", "invalid-pin"])
