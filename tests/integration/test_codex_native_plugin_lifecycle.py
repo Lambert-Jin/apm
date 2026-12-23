@@ -384,7 +384,10 @@ def test_installed_cli_registers_complete_codex_bundle_disabled(
         ("missing", "fs/remove", {"path": str(installed), "recursive": True, "force": False}),
     ):
         _native(codex, env, tmp_path, method, params)
-        assert compute_native_bundle_hash(installed) != compute_native_bundle_hash(source)
+        if method == "fs/remove":
+            assert not os.path.lexists(installed)
+        else:
+            assert compute_native_bundle_hash(installed) != compute_native_bundle_hash(source)
         before = next(iter(json.loads(ledger.read_bytes())["plugins"].values()))
         result = _apm(
             runner,
